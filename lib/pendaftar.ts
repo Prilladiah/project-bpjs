@@ -1,7 +1,8 @@
 import { randomUUID } from "crypto";
 import JSZip from "jszip";
 import { put, del } from "@vercel/blob";
-import { redis } from "./store";
+import { desc, eq } from "drizzle-orm";
+import { db, schema } from "@/db";
 import { hariIni, tambahBulan } from "./tanggal";
 
 export type Status = "menunggu" | "diterima" | "ditolak";
@@ -18,14 +19,14 @@ export type Pendaftar = {
   kantor?: string;
   tanggalMulai?: string;
   tanggalSelesai?: string;
-  status?: Status; // data lama belum punya: dianggap "menunggu"
-  diterimaPada?: string; // waktu admin menekan Terima
+  status?: Status;
+  diterimaPada?: string;
   zipUrl?: string;
 };
 
 export type Berkas = { cv: Blob; surat: Blob; proposal: Blob };
 
-const HASH = "pendaftar";
+const T = schema.pendaftar;
 
 export const statusOf = (p: Pendaftar): Status => p.status ?? "menunggu";
 
@@ -33,13 +34,32 @@ export function namaAman(nama: string) {
   return nama.replace(/[\\/:*?"<>|\x00-\x1f]/g, "").replace(/\s+/g, " ").trim().slice(0, 80) || "Pendaftar";
 }
 
+function ke(r: typeof T.$inferSelect): Pendaftar {
+  return {
+    id: r.id,
+    waktu: r.waktu.toISOString(),
+    nama: r.nama,
+    email: r.email,
+    hp: r.hp,
+    universitas: r.universitas,
+    jurusan: r.jurusan,
+    durasi: r.durasi,
+    kantor: r.kantor ?? undefined,
+    tanggalMulai: r.tanggalMulai ?? undefined,
+    tanggalSelesai: r.tanggalSelesai ?? undefined,
+    status: r.status as Status,
+    diterimaPada: r.diterimaPada?.toISOString(),
+    zipUrl: r.zipUrl ?? undefined,
+  };
+}
+
 export async function listPendaftar(): Promise<Pendaftar[]> {
-  const all = await redis.hgetall<Record<string, Pendaftar>>(HASH);
-  return Object.values(all ?? {}).sort((a, b) => b.waktu.localeCompare(a.waktu));
+  return (await db.select().from(T).orderBy(desc(T.waktu))).map(ke);
 }
 
 export async function getPendaftar(id: string) {
-  return (await redis.hget<Pendaftar>(HASH, id)) ?? undefined;
+  const [r] = await db.select().from(T).where(eq(T.id, id)).limit(1);
+  return r ? ke(r) : undefined;
 }
 
 export async function simpanPendaftar(
@@ -61,15 +81,24 @@ export async function simpanPendaftar(
     contentType: "application/zip",
   });
 
-  const record: Pendaftar = {
-    id,
-    waktu: new Date().toISOString(),
-    ...data,
-    status: "menunggu",
-    zipUrl: blob.url,
-  };
-  await redis.hset(HASH, { [id]: record });
-  return record;
+  const [r] = await db
+    .insert(T)
+    .values({
+      id,
+      nama: data.nama,
+      email: data.email,
+      hp: data.hp,
+      universitas: data.universitas,
+      jurusan: data.jurusan,
+      durasi: data.durasi,
+      kantor: data.kantor ?? null,
+      tanggalMulai: data.tanggalMulai ?? null,
+      tanggalSelesai: data.tanggalSelesai ?? null,
+      status: "menunggu",
+      zipUrl: blob.url,
+    })
+    .returning();
+  return ke(r);
 }
 
 export async function ubahStatus(id: string, status: Status) {
@@ -77,18 +106,17 @@ export async function ubahStatus(id: string, status: Status) {
   const p = await getPendaftar(id);
   if (!p) return;
   const diterimaPada =
-    status === "diterima" ? p.diterimaPada ?? new Date().toISOString() : undefined;
-  await redis.hset(HASH, { [id]: { ...p, status, diterimaPada } });
+    status === "diterima" ? new Date(p.diterimaPada ?? Date.now()) : null;
+  await db.update(T).set({ status, diterimaPada }).where(eq(T.id, id));
 }
 
 export async function hapusPendaftar(id: string) {
   if (!/^[\w-]+$/.test(id)) return;
   const p = await getPendaftar(id);
   if (p?.zipUrl) await del(p.zipUrl).catch(() => {});
-  await redis.hdel(HASH, id);
+  await db.delete(T).where(eq(T.id, id));
 }
 
-// Hapus pendaftar yang tanggal selesainya sudah lewat lebih dari 1 bulan
 export async function hapusKadaluarsa(): Promise<number> {
   const today = hariIni();
   let n = 0;
