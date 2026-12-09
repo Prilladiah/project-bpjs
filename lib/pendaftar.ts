@@ -1,3 +1,4 @@
+import { unstable_noStore as noStore } from "next/cache";
 import { randomUUID } from "crypto";
 import JSZip from "jszip";
 import { put, del } from "@vercel/blob";
@@ -28,6 +29,19 @@ export type Berkas = { cv: Blob; surat: Blob; proposal: Blob };
 
 const T = schema.pendaftar;
 
+async function coba<R>(fn: () => Promise<R>, kali = 3): Promise<R> {
+  let err: unknown;
+  for (let i = 0; i < kali; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      err = e;
+      await new Promise((r) => setTimeout(r, 400 * (i + 1)));
+    }
+  }
+  throw err;
+}
+
 export const statusOf = (p: Pendaftar): Status => p.status ?? "menunggu";
 
 export function namaAman(nama: string) {
@@ -54,11 +68,14 @@ function ke(r: typeof T.$inferSelect): Pendaftar {
 }
 
 export async function listPendaftar(): Promise<Pendaftar[]> {
-  return (await db.select().from(T).orderBy(desc(T.waktu))).map(ke);
+  noStore();
+  const rows = await coba(() => db.select().from(T).orderBy(desc(T.waktu)));
+  return rows.map(ke);
 }
 
 export async function getPendaftar(id: string) {
-  const [r] = await db.select().from(T).where(eq(T.id, id)).limit(1);
+  noStore();
+  const [r] = await coba(() => db.select().from(T).where(eq(T.id, id)).limit(1));
   return r ? ke(r) : undefined;
 }
 
